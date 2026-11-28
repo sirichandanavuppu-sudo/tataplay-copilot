@@ -15,6 +15,7 @@ Run these numbered commands in PowerShell from the repository folder using Pytho
 4. Audit the raw data with `.\.venv\Scripts\python.exe audit_data.py`.
 5. Clean the data with `.\.venv\Scripts\python.exe clean_data.py`.
 6. Create the SQLite database and run the SQL queries with `.\.venv\Scripts\python.exe build_database.py`.
+7. Train and evaluate the churn models, then save the selected pipeline and test scores with `.\.venv\Scripts\python.exe train_churn.py`.
 
 ## Part A
 
@@ -180,3 +181,167 @@ returns the same top spenders and differs at later positions, while
 | R000058 | 2026-03-13 | 498 | 2,490 |
 
 TP00010 had five successful recharges, totaling INR 2,490.
+
+## Part B
+
+### Problem framing
+
+| Question | Answer |
+|---|---|
+| What decision does the prediction support? | Which subscribers should the retention team contact before they cancel? |
+| Who acts, and what do they do differently? | The retention team contacts subscribers flagged as likely to cancel and considers an eligible offer. |
+| What is the exact target column? | `churned`. A value of `1` means the subscriber cancelled in April 2026. A value of `0` means they stayed. |
+| Is the target a number or a category? | A category with two possible outcomes, stored as 0 or 1. |
+| What does a wrong prediction cost? | Missing a subscriber who cancels costs INR 1,200. Offering a deal to someone who would have stayed costs INR 300. |
+
+Of the 2,400 subscribers, 514 cancelled (21.42%).
+
+### Features, split, and leakage
+
+I used 12 numeric features and 4 categorical features. From recharge history
+through March 31, 2026, I computed successful recharge count, failed recharge
+count, and days since the last successful recharge. The 76 subscribers with
+no successful recharge had a missing recency value.
+
+| Set | Subscribers | Churners |
+|---|---:|---:|
+| Training | 1,440 | 308 |
+| Validation | 480 | 103 |
+| Test | 480 | 103 |
+
+The training set fits the pipelines, the validation set compares models and
+selects alert thresholds, and the test set is used for final evaluation
+after those choices are locked.
+
+| Random forest experiment | Validation accuracy | Validation churn F1 |
+|---|---:|---:|
+| Without leakage | 0.823 | 0.514 |
+| With leakage | 0.983 | 0.961 |
+
+`closure_request_logged` was recorded while the subscriber was leaving, and
+`next_cycle_recharge_inr` was known only after the next cycle. The leaky
+model cannot be used for a March 31 prediction because those inputs would
+be unavailable at that time.
+
+### Preprocessing
+
+I filled numeric blanks with training medians and scaled the numeric
+columns. I filled categorical blanks with the most frequent training value
+and one-hot encoded the categories.
+
+| Check | Result |
+|---|---:|
+| Output columns | 31 |
+| Training median age | 38.0 |
+| Training mean tenure in months | 22.65 |
+| Full-data mean tenure in months | 22.46 |
+
+The means differ because the scaler learned from the training subset, which
+has a slightly different mix of subscribers. I confirmed in code that the
+transformed training data has no missing values.
+
+### Baseline, model comparison, and overfitting
+
+| Model | Training accuracy | Validation accuracy | Validation precision | Validation recall | Validation churn F1 |
+|---|---:|---:|---:|---:|---:|
+| Majority baseline (always predicts stays) | — | 0.785 | — | — | 0.000 |
+| Logistic regression | — | 0.833 | 0.646 | 0.495 | 0.560 |
+| Unrestricted decision tree | 1.000 | — | — | — | 0.459 |
+| Default random forest | 1.000 | — | — | — | 0.514 |
+
+The majority baseline achieved 0.785 accuracy because most subscribers
+stayed. It caught zero churners, giving it a churn F1 of 0.000.
+
+| Tree max_depth | Training accuracy | Validation churn F1 |
+|---:|---:|---:|
+| 1 | 0.815 | 0.434 |
+| 2 | 0.832 | 0.413 |
+| 3 | 0.839 | 0.408 |
+| 4 | 0.844 | 0.422 |
+| 5 | 0.863 | 0.529 |
+| 6 | 0.883 | 0.545 |
+| 7 | 0.908 | 0.488 |
+| 8 | 0.924 | 0.489 |
+| 9 | 0.944 | 0.468 |
+| 10 | 0.957 | 0.440 |
+
+After depth 6, training accuracy kept rising while validation F1 stayed
+below its peak, showing that the deeper trees fit the training data better
+but caught churn less effectively on unseen rows. A greedy tree chooses the
+best split at each step on the rows it has, so deep branches can learn
+patterns specific to small groups in the training data.
+
+### Cross-validation
+
+I used five stratified folds with shuffling and `random_state=42`.
+Both grid searches scored churn-class F1 using only the training rows.
+
+| Model | Settings tried | Cross-validation fits | Best parameters | Mean CV F1 | Standard deviation |
+|---|---:|---:|---|---:|---:|
+| Logistic regression | 5 | 25 | `C=100` | 0.507 | 0.035 |
+| Random forest | 45 | 225 | `max_depth=8`, `max_features=5`, `n_estimators=100` | 0.439 | 0.061 |
+
+Logistic regression was more consistent because its F1 varied less across
+the five folds. That matters because a model that performs similarly across
+different training splits gives the retention team a more dependable estimate
+of how it may perform on new subscribers.
+
+### Cost-based alert threshold and final test
+
+I tested thresholds from 0.10 to 0.90 in steps of 0.05 on the validation
+set. Each missed churner cost INR 1,200, and each unnecessary offer cost
+INR 300.
+
+| Model | Selected threshold | Validation cost (INR) |
+|---|---:|---:|
+| Logistic regression | 0.20 | 56,400 |
+| Random forest | 0.30 | 53,100 |
+
+I selected the random forest because it had the lowest validation cost,
+saving INR 3,300 compared with logistic regression on that set. Logistic
+regression is easier to explain because its coefficients show the direction
+of each feature's association with churn. The random forest's lower
+validation cost justified using the more complex model, and its feature
+importances can help the retention desk understand which inputs it relies on.
+
+| Test policy | TN | FP | FN | TP | Precision | Recall | Churn F1 | Cost (INR) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Logistic regression at 0.20 | 275 | 102 | 17 | 86 | 0.457 | 0.835 | 0.591 | 51,000 |
+| Random forest at 0.30 | 310 | 67 | 29 | 74 | 0.525 | 0.718 | 0.607 | 54,900 |
+| No action | 377 | 0 | 103 | 0 | — | — | — | 123,600 |
+| Offer everyone | 0 | 377 | 0 | 103 | — | — | — | 113,100 |
+
+The selected random forest cost 44.4% of no action, below the 60% limit.
+Its recall of 0.718 and churn F1 of 0.607 exceeded the minimums of 0.55
+and 0.50. Logistic regression had a lower test cost, and the selection
+was already fixed before test evaluation.
+
+I fitted and tuned the pipelines using training rows, selected the
+thresholds and model using validation rows, and evaluated the fixed
+choices on test rows. No imputer, scaler, encoder, or threshold search
+saw the test rows.
+
+### Model explanation and saved outputs
+
+| Random forest feature | Importance | What it means for the retention team |
+|---|---:|---|
+| `numeric__support_calls_90d` | 0.1961 | Recent support call volume was the model's most important input. |
+| `numeric__recency_days` | 0.0906 | The model used how long it had been since a subscriber last recharged successfully. |
+| `numeric__tenure_months` | 0.0818 | How long someone had been subscribed helped the model estimate churn risk. |
+| `numeric__n_success_6m` | 0.0786 | The number of successful recharges helped the model distinguish subscribers with different recharge histories. |
+| `numeric__hd_hours_per_week` | 0.0668 | Weekly HD viewing gave the model information about how much a subscriber used the service. |
+
+Random forest importance shows how much the model relied on a feature.
+The logistic regression coefficients show the direction of each association
+when the other inputs are held fixed.
+
+| Logistic regression feature | Coefficient | Business reading |
+|---|---:|---|
+| `support_calls_90d` | +1.0747 | More support calls were associated with higher predicted churn risk. |
+| `tenure_months` | -0.5112 | Longer tenure was associated with lower predicted churn risk. |
+| `n_failed_6m` | +0.2111 | More failed recharges were associated with higher predicted churn risk. |
+
+I saved the selected random forest pipeline to `outputs/churn_model.joblib`.
+After reloading it, I verified that it reproduced the original test
+probabilities exactly. `outputs/test_scores.csv` contains 480 rows with
+the columns `subscriber_id`, `churn_probability`, and `churned`.
