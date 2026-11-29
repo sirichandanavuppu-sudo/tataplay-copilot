@@ -18,6 +18,11 @@ Run these numbered commands in PowerShell from the repository folder using Pytho
 7. Train and evaluate the churn models, then save the selected pipeline and test scores with `.\.venv\Scripts\python.exe train_churn.py`.
 8. Build the subscriber segments with `.\.venv\Scripts\python.exe segment_subscribers.py`.
 9. Train the spend models and build the priority list with `.\.venv\Scripts\python.exe train_spend.py`.
+10. Run the offline chat client demonstrations with `.\.venv\Scripts\python.exe demo_llm_client.py`.
+11. Compare the three ticket classification prompts and save the results with `.\.venv\Scripts\python.exe classify_tickets.py`.
+12. Extract and validate ticket records with `.\.venv\Scripts\python.exe extract_tickets.py`.
+13. Evaluate policy retrieval and grounded answers with `.\.venv\Scripts\python.exe policy_assistant.py`.
+14. Generate and validate the 15 retention briefs with `.\.venv\Scripts\python.exe copilot.py`.
 
 ## Part A
 
@@ -463,3 +468,192 @@ and actual churn outcome for each of the 15 subscribers.
 
 This list illustrates the method using test subscribers whose outcomes
 are already known, so it does not measure performance on future subscribers.
+
+## Part D
+
+### Chat API client
+
+| Check | Result |
+|---|---|
+| Request without Authorization | HTTP 401 |
+| Request to the wrong URL | HTTP 404 |
+| Request with `max_tokens=3` | `finish_reason` was `length` |
+| Asked “What is my name?” alone | I do not know your name. |
+| Asked with the earlier messages included | Your name is Asha. |
+| 30 client requests after reset | 3 rate limits recovered, 33 total calls to `post` |
+
+The client uses `mock_llm.py` by default. It retries only HTTP 429,
+with up to three waits of 0.05, 0.10, and 0.20 seconds. It logs a warning
+when the reply is cut short.
+
+Optional live mode uses `requests` when `LLM_MODE=live` and reads the
+key from `OPENROUTER_API_KEY`. All reported results use the offline mock.
+
+### Ticket classification
+
+I compared three prompts on 146 readable tickets. The few-shot prompt
+included 13 labeled examples. I reset the mock before each run.
+
+| Prompt | Valid labels | Correct | Accuracy | Recovered rate limits |
+|---|---:|---:|---:|---:|
+| Weak | 0 of 146 | 0 of 146 | 0.00% | 18 |
+| Strong zero-shot | 146 of 146 | 123 of 146 | 84.25% | 18 |
+| Few-shot | 146 of 146 | 142 of 146 | 97.26% | 18 |
+
+The weak prompt produced explanatory sentences, so none matched the
+required label format. The classifier saved the zero-shot and few-shot
+labels to `outputs/ticket_classification.csv`.
+
+| Ticket | Text | Correct label | Few-shot label |
+|---|---|---|---|
+| T0041 | Subscriber ID TP01253. My last recharge went through fine, now I want to move to the Premium plan. | plan_change | billing |
+| T0094 | I want to cancel my subscription because the picture keeps freezing. | cancellation | signal |
+| T0110 | Subscriber ID TP00447. I do not want to cancel, but there is no signal since last night. | signal | cancellation |
+| T0136 | Subscriber ID TP02248. I do not want to cancel, but there is no signal since last night. Please help. | signal | cancellation |
+
+All four tickets mention two possible intents. I would tell the model
+to prioritize the action the subscriber is asking for and recognize when
+they explicitly say they do not want an action. I would also add labeled
+examples of mixed and negated intents, then test on fresh tickets.
+
+A reasoning prompt can justify its extra token cost when the model has
+to weigh several conditions or interpret conflicting evidence. This
+classifier has four fixed labels and the few-shot prompt already reaches
+97.26%, so a longer reasoning response adds little value to this task.
+
+### Validated ticket extraction
+
+Pydantic converted the urgency string `"3"` to the integer `3`.
+It rejected urgency `9` with `less_than_equal` on the `urgency` field
+and category `"refund"` with `literal_error` on the `category` field.
+
+| Outcome | Tickets |
+|---|---:|
+| Valid on first attempt | 118 |
+| Valid after one retry | 28 |
+| Valid after two retries | 0 |
+| Sent to manual review | 4 |
+| Total | 150 |
+
+| First-attempt failure | Tickets |
+|---|---:|
+| Invalid JSON wrapped in chatty prose | 12 |
+| Invalid JSON from unreadable tickets | 4 |
+| Valid JSON with an invalid category | 10 |
+| Valid JSON with urgency outside 1–5 | 6 |
+| Total | 32 |
+
+The client recovered from 23 rate limits. Of the 146 valid records,
+31 requested a refund and 75 had no subscriber ID in the extracted record.
+
+The manual-review tickets were `T0018`, `T0059`, `T0104`, and `T0141`.
+In production, I would send these to a support agent with the original
+ticket and validation error so the agent could request clearer details.
+
+The script saved all 150 results to `outputs/ticket_extractions.jsonl`.
+
+### Policy retrieval
+
+I used Chroma with cosine distance and
+`SentenceTransformerEmbeddingFunction` with `all-MiniLM-L6-v2`.
+The index used 400-character chunks with 60 characters of overlap.
+
+| Policy file | Chunks |
+|---|---:|
+| cancellation_policy.txt | 2 |
+| plan_change_policy.txt | 3 |
+| recharge_and_refund_policy.txt | 3 |
+| retention_offers_policy.txt | 3 |
+| technical_support_policy.txt | 2 |
+| Total | 13 |
+
+| Retrieval result | Value |
+|---|---:|
+| Correct file in the top 3 | 12 of 12 |
+| Correct file at rank 1 | 12 of 12 |
+| Keyword baseline correct at rank 1 | 9 of 12 |
+| Answerable top-1 similarity range | 0.334 to 0.637 |
+| Answerable mean top-1 similarity | 0.514 |
+| Unanswerable top-1 similarity range | -0.047 to 0.304 |
+
+| Unanswerable question | Top-1 similarity |
+|---|---:|
+| Who won the cricket world cup final? | 0.069 |
+| Give me a recipe for paneer butter masala. | -0.047 |
+| Does the company offer a student discount? | 0.295 |
+| Is international roaming available on the mobile app? | 0.304 |
+
+Meaning-based search can connect phrases such as “cheaper pack” and
+“downgrade” even when the question and policy use different words.
+The international roaming question came closest to passing, likely
+because “mobile app” sounds related to the service even though the
+policies do not cover roaming.
+
+I chose 0.3188 as the midpoint between the highest unanswerable score
+and the lowest answerable score. The gap is only about 0.030, leaving
+roughly 0.015 on each side of the cutoff. A different embedding build
+could move a borderline question across it.
+
+### Grounded answers and chunk size
+
+The grounded assistant included the expected fact in 12 of 12 answerable
+questions. All 4 unanswerable questions were below the similarity cutoff
+and received the fallback without a model call.
+
+All 16 ungrounded requests returned the same invented reply: “As of my
+last update, this is usually processed within 3 working days and the fee
+is typically INR 500.”
+
+| Chunk size / overlap | Chunks | Expected fact in top 3 chunks | Grounded answers with the expected fact |
+|---|---:|---:|---:|
+| 400 / 60 | 13 | 12 of 12 | 12 of 12 |
+| 200 / 30 | 25 | 11 of 12 | 8 of 12 |
+
+Smaller chunks can split a policy rule from the condition that explains
+when it applies. Even when a retrieved chunk contains the expected fact,
+the missing surrounding text can make the model pick a different sentence.
+
+I saved all 16 evaluation rows to `outputs/rag_eval.csv`.
+
+### Retention Copilot
+
+I generated 15 briefs from the Part C priority list. For each subscriber,
+I read tenure and failed recharges from SQLite, rebuilt the Part B
+features, and re-scored the subscriber with the saved churn model.
+All 15 probabilities matched the saved scores to four decimal places.
+All 15 briefs passed validation and cited `retention_offers_policy.txt`.
+
+| Risk band | Churn probability | Briefs |
+|---|---|---:|
+| High | 0.40 or higher | 14 |
+| Medium | At least 0.20 and below 0.40 | 1 |
+| Low | Below 0.20 | 0 |
+
+The rules are applied in the order shown.
+
+| Condition | Recommended action | Briefs |
+|---|---|---:|
+| High risk and at least 3 failed recharges | Auto-renew setup call and a 7-day grace extension | 4 |
+| Otherwise High risk with tenure of at least 12 months | 15 percent loyalty discount on the next three recharges | 4 |
+| Otherwise High risk | Free add-on pack for 2 months | 6 |
+| Medium or Low risk | Keep monitoring the account without a retention offer | 1 |
+
+`TP01015` was High in this run because its churn probability was 0.4021.
+I saved the subscriber facts and validated briefs to
+`outputs/retention_briefs.jsonl`.
+
+## Limitations and Next Steps
+
+- The subscribers, tickets, and policies are synthetic. Before using
+  this approach in practice, evaluate it on approved real data.
+- Churn is measured over one month. Test on later months to see whether
+  model performance and the cost-based threshold hold up over time.
+- The spend model learns from subscribers who stayed. Estimates for
+  subscribers who left assume their spending would be comparable if they
+  stayed, and their hypothetical recharge cannot be checked directly.
+- The priority list uses test subscribers with known outcomes. Evaluate
+  it on a future cohort before using it to guide outreach.
+- The deterministic mock covers a narrow set of responses. Test a
+  production model on more varied tickets and policy questions before use.
+- The retrieval cutoff has only about 0.015 of margin on either side in
+  this evaluation. Validate it on a larger, separate set of questions.

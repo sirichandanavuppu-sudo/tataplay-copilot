@@ -22,7 +22,8 @@ def build_features(subscribers, recharges):
     subscriber_ids = result["subscriber_id"]
     result["n_success_6m"] = subscriber_ids.map(success_counts).fillna(0).astype(int)
     result["n_failed_6m"] = subscriber_ids.map(failed_counts).fillna(0).astype(int)
-    result["recency_days"] = (SNAPSHOT_DATE - subscriber_ids.map(last_success)).dt.days
+    recency_by_subscriber = (SNAPSHOT_DATE - last_success).dt.days
+    result["recency_days"] = subscriber_ids.map(recency_by_subscriber)
     return result
 
 
