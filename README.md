@@ -16,6 +16,8 @@ Run these numbered commands in PowerShell from the repository folder using Pytho
 5. Clean the data with `.\.venv\Scripts\python.exe clean_data.py`.
 6. Create the SQLite database and run the SQL queries with `.\.venv\Scripts\python.exe build_database.py`.
 7. Train and evaluate the churn models, then save the selected pipeline and test scores with `.\.venv\Scripts\python.exe train_churn.py`.
+8. Build the subscriber segments with `.\.venv\Scripts\python.exe segment_subscribers.py`.
+9. Train the spend models and build the priority list with `.\.venv\Scripts\python.exe train_spend.py`.
 
 ## Part A
 
@@ -166,9 +168,9 @@ First four rows for Kolkata:
 | TP00143 | 6,582 | 3 | 2 | 3 |
 | TP01355 | 6,582 | 3 | 2 | 4 |
 
-I used `RANK() = 1` to include every tied top spender. `DENSE_RANK() = 1`
-returns the same top spenders and differs at later positions, while
-`ROW_NUMBER() = 1` picks only one subscriber per city.
+I would use `ROW_NUMBER() = 1` to select exactly one top spender per city,
+breaking ties by `subscriber_id`, because `RANK() = 1` and `DENSE_RANK() = 1`
+both return multiple subscribers when the highest total is tied.
 
 #### Q4 — Running total for TP00010
 
@@ -345,3 +347,119 @@ I saved the selected random forest pipeline to `outputs/churn_model.joblib`.
 After reloading it, I verified that it reproduced the original test
 probabilities exactly. `outputs/test_scores.csv` contains 480 rows with
 the columns `subscriber_id`, `churn_probability`, and `churned`.
+
+## Part C
+
+### Choosing the number of segments
+
+I standardized tenure in months, weekly viewing hours, and monthly recharge
+amount for all 2,400 subscribers before running K-means.
+
+| K | Inertia | Silhouette |
+|---:|---:|---:|
+| 2 | 3,728.2 | 0.420 |
+| 3 | 2,813.0 | 0.346 |
+| 4 | 2,193.9 | 0.340 |
+| 5 | 1,781.1 | 0.343 |
+| 6 | 1,502.5 | 0.344 |
+| 7 | 1,292.8 | 0.364 |
+| 8 | 1,191.4 | 0.336 |
+
+Inertia is lower at K=8 because more centers let subscribers sit closer
+to their assigned centers. K=2 has the highest silhouette here because the
+two broad groups are better separated relative to how spread out they are.
+I chose K=4 because the gains in inertia get smaller after four groups,
+the silhouette scores for K=3 to K=5 are close, and four groups give the
+business enough detail to consider different actions.
+
+### Segment profiles and recommended actions
+
+| ID | Segment | Subscribers | Mean tenure (months) | Mean weekly hours | Mean monthly recharge (INR) | Churn rate | Recommended action |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 0 | Budget Viewers | 593 | 23.583 | 7.077 | 301.325 | 22.4% | Help subscribers find low-cost packs that suit what they watch. |
+| 1 | Established Regulars | 543 | 34.162 | 22.239 | 559.727 | 13.4% | Recommend content already included in their plan. |
+| 2 | Premium | 480 | 34.202 | 33.639 | 942.323 | 10.6% | Prioritize resolving service issues to maintain their viewing experience. |
+| 3 | At-Risk | 784 | 6.316 | 14.851 | 513.508 | 32.8% | Offer an early check-in to help resolve setup or recharge issues. |
+
+The segment IDs are labels with no order. Premium has the highest mean
+monthly recharge, and At-Risk has the highest churn rate. I used churn only
+to describe the groups after clustering. The four profiles support distinct
+actions for budget viewers, established regulars, heavy premium viewers,
+and newer subscribers with higher churn.
+
+### Assigning a new subscriber
+
+The new subscriber has 4 months of tenure, watches 15 hours per week, and
+recharges INR 520 per month. I subtracted the fitted mean and divided by the
+fitted standard deviation for each feature. The scaled inputs were
+`[-1.2063, -0.3226, -0.1429]` in tenure, viewing, and recharge order.
+
+| Segment ID | Scaled centroid | Euclidean distance |
+|---:|---|---:|
+| 0 | `[0.0734, -1.0834, -0.9806]` | 1.7083 |
+| 1 | `[0.7629, 0.3727, 0.0075]` | 2.0937 |
+| 2 | `[0.7673, 1.4673, 1.4749]` | 3.1170 |
+| 3 | `[-1.0560, -0.3379, -0.1667]` | 0.1529 |
+
+For each centroid, I squared the three differences, added them, and took
+the square root. Segment 3 (At-Risk) had the smallest distance, and
+`KMeans.predict()` also returned segment 3.
+
+### Viewing correlations and spend prediction
+
+| Viewing feature | Weekly hours | HD hours | Sports hours | Channels watched |
+|---|---:|---:|---:|---:|
+| Weekly hours | 1.000 | 0.979 | 0.947 | 0.938 |
+| HD hours | 0.979 | 1.000 | 0.927 | 0.921 |
+| Sports hours | 0.947 | 0.927 | 1.000 | 0.891 |
+| Channels watched | 0.938 | 0.921 | 0.891 | 1.000 |
+
+Five pairs had absolute correlation above 0.90: weekly hours and HD hours
+(0.979), weekly hours and sports hours (0.947), weekly hours and channels
+watched (0.938), HD hours and sports hours (0.927), and HD hours and
+channels watched (0.921).
+
+I trained the spend models using only subscribers who stayed, because their
+next-cycle recharge amounts were available. The split had 1,508 training
+rows and 378 test rows. I scaled features inside each pipeline and tuned
+Ridge and Lasso using five-fold cross-validation on the training set.
+
+| Model | Best alpha | Mean CV R² | Test R² | Test MAE (INR) | Test RMSE (INR) |
+|---|---:|---:|---:|---:|---:|
+| Linear regression | N/A | 0.9941 | 0.9930 | 20.16 | 24.70 |
+| Ridge | 0.01 | 0.9941 | 0.9930 | 20.16 | 24.70 |
+| Lasso | 0.1 | 0.9941 | 0.9930 | 20.11 | 24.65 |
+
+Lasso set `tenure_months`, `hours_watched_per_week`, and `channels_watched`
+to exactly zero. Several viewing features carry similar information,
+so keeping all of them adds little predictive value. Lasso penalizes
+nonzero coefficients and can keep some of those correlated features
+while setting redundant ones to zero.
+
+Across five 80% samples of the training set, the population standard
+deviation of the standardized weekly viewing coefficient was 1.9451 for
+linear regression and 0.8955 for Ridge with alpha 30. Ridge made the
+coefficient more stable. With correlated features, a model can predict
+well even when the coefficient of an individual feature changes
+substantially across samples.
+
+### Revenue at risk
+
+I used the best Ridge model (alpha 0.01) to estimate the next recharge
+amount for all 480 Part B test subscribers, including those who cancelled.
+For each subscriber, I multiplied the churn probability by the predicted
+recharge amount and saved the 15 highest results.
+
+| Result | Value |
+|---|---:|
+| Subscribers scored | 480 |
+| Subscribers on the priority list | 15 |
+| Total estimated revenue at risk for the top 15 (INR) | 8,716.53 |
+| Top 15 subscribers who actually cancelled | 12 |
+
+`outputs/retention_priority.csv` contains the subscriber ID, churn
+probability, predicted next recharge, revenue at risk, segment name,
+and actual churn outcome for each of the 15 subscribers.
+
+This list illustrates the method using test subscribers whose outcomes
+are already known, so it does not measure performance on future subscribers.
