@@ -229,6 +229,13 @@ after those choices are locked.
 model cannot be used for a March 31 prediction because those inputs would
 be unavailable at that time.
 
+I used 12 numeric features and 4 categorical features:
+
+- Numeric: `tenure_months`, `age`, `add_on_count`, `monthly_recharge_inr`, `hours_watched_per_week`, `hd_hours_per_week`, `sports_hours_per_week`, `channels_watched`, `support_calls_90d`, `n_success_6m`, `n_failed_6m`, `recency_days`
+- Categorical: `city`, `plan_id`, `payment_mode`, `auto_renew`
+
+From recharge history through March 31, 2026, I computed `n_success_6m`, `n_failed_6m`, and `recency_days`. The 76 subscribers with no successful recharge had a missing recency value.
+
 ### Preprocessing
 
 I filled numeric blanks with training medians and scaled the numeric
