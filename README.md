@@ -11,6 +11,7 @@ Run these numbered commands in PowerShell from the repository folder using Pytho
 1. Create a virtual environment with `py -3.12 -m venv .venv`.
 2. Install dependencies with `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`.
 3. Generate the data with `.\.venv\Scripts\python.exe generate_data.py`.
+This step creates `data/raw/` and `data/policies/`. Those folders are generated locally and do not need to be committed.
 4. Audit the raw data with `.\.venv\Scripts\python.exe audit_data.py`.
 5. Clean the data with `.\.venv\Scripts\python.exe clean_data.py`.
 6. Create the SQLite database and run the SQL queries with `.\.venv\Scripts\python.exe build_database.py`.
